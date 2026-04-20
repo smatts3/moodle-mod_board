@@ -59,6 +59,17 @@ final class comment {
         $event = \mod_board\event\add_comment::create_from_comment($comment, $note, $column, $board, $context);
         $event->trigger();
 
+        // Notify the owner of the post that a new comment has been added.
+        // Wrapped so a messaging failure cannot break the comment-create request.
+        try {
+            self::notify_owner_of_new_comment($comment, $note, $column, $board, $context);
+        } catch (\Throwable $e) {
+            debugging(
+                'mod_board: failed to send comment notification: ' . $e->getMessage(),
+                DEBUG_DEVELOPER
+            );
+        }
+
         return $comment;
     }
 
@@ -89,5 +100,93 @@ final class comment {
 
         $event = \mod_board\event\delete_comment::create_from_comment($comment, $note, $column, $board, $context);
         $event->trigger();
+    }
+
+        /**
+     * Send a Moodle notification to the owner of a post when a new comment is added.
+     *
+     * Respects the recipient's notification preferences via message_send(). Skips
+     * self-comments and deleted / suspended recipients.
+     *
+     * @param stdClass $comment The newly created comment record.
+     * @param stdClass $note The note being commented on.
+     * @param stdClass $column The column containing the note.
+     * @param stdClass $boardrecord The board record.
+     * @param \context_module $context The module context.
+     * @return void
+     */
+    private static function notify_owner_of_new_comment(
+        stdClass $comment,
+        stdClass $note,
+        stdClass $column,
+        stdClass $boardrecord,
+        \context_module $context
+    ): void {
+        global $DB;
+
+        $recipientid = (int) $note->userid;
+        $commenterid = (int) $comment->userid;
+
+        // Don't notify users about their own comments on their own post.
+        if ($recipientid <= 0 || $recipientid === $commenterid) {
+            return;
+        }
+
+        // Skip deleted / suspended recipients.
+        $recipient = \core_user::get_user($recipientid);
+        if (!$recipient || !empty($recipient->deleted) || !empty($recipient->suspended)) {
+            return;
+        }
+
+        // Load the no-reply user as the fromuser.
+        $fromuser = \core_user::get_noreply_user();
+
+        $course = $DB->get_record('course', ['id' => $boardrecord->course], '*', MUST_EXIST);
+
+        $viewurl = new \moodle_url('/mod/board/view.php', ['id' => $context->instanceid]);
+
+        // Build language string placeholders.
+        $a = new stdClass();
+        $a->fromuser = fullname($fromuser);
+        $a->boardname = format_string($boardrecord->name, true, ['context' => $context]);
+        $a->coursename = format_string(
+            $course->fullname,
+            true,
+            ['context' => \context_course::instance($course->id)]
+        );
+        $a->comment = $comment->content;
+        $a->noteheading = get_note_title($note);
+        $a->url = $viewurl->out(false);
+
+        $subject = get_string('comment_notification_subject', 'mod_board', $a);
+        $fullmsg = get_string('comment_notification_body', 'mod_board', $a);
+        $smallmsg = get_string('comment_notification_small', 'mod_board', $a);
+
+        // HTML variant — escape user-supplied content.
+        $htmla = clone $a;
+        $htmla->commenter = s($a->commenter);
+        $htmla->boardname = s($a->boardname);
+        $htmla->coursename = s($a->coursename);
+        $htmla->noteheading = s($a->noteheading);
+        $htmla->comment = nl2br(s($a->comment));
+        $htmla->url = (string) $viewurl;
+        $fullmsghtml = get_string('comment_notification_body_html', 'mod_board', $htmla);
+
+        $message = new \core\message\message();
+        $message->component = 'mod_board';
+        $message->name = 'comment_added';
+        $message->userfrom = $fromuser;
+        $message->userto = $recipient;
+        $message->subject = $subject;
+        $message->fullmessage = $fullmsg;
+        $message->fullmessageformat = FORMAT_PLAIN;
+        $message->fullmessagehtml = $fullmsghtml;
+        $message->smallmessage = $smallmsg;
+        $message->notification = 1;
+        $message->contexturl = $viewurl->out(false);
+        $message->contexturlname = $a->boardname;
+        $message->courseid = $course->id;
+
+        message_send($message);
     }
 }
